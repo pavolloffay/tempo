@@ -1,0 +1,21 @@
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: telemetrygen
+  namespace: tempo-kafka
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: telemetrygen
+          image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest
+          args:
+            - traces
+            - --traces
+            - "50"
+            - --otlp-endpoint
+            - distributor.tempo-kafka.svc.cluster.local:4317
+            - --otlp-insecure

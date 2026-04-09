@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - strimzi-operator.yaml
+  - kafka.yaml
+  - minio.yaml
+  - tempo-config.yaml
+  - gossip-ring.yaml
+  - distributor.yaml
+  - live-store.yaml
+  - block-builder.yaml
+  - backend-scheduler.yaml
+  - backend-worker.yaml
+  - query-frontend.yaml
+  - querier.yaml
+  - telemetrygen.yaml

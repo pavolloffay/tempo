@@ -1,0 +1,154 @@
+---
+# Zone A
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: live-store-zone-a
+  namespace: tempo-kafka
+spec:
+  serviceName: live-store-zone-a
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: live-store
+      zone: zone-a
+      tempo-gossip-member: "true"
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: live-store
+        zone: zone-a
+        tempo-gossip-member: "true"
+    spec:
+      containers:
+        - name: live-store
+          image: localhost/pavolloffay/tempo:no-kafka-1
+          args:
+            - -config.file=/conf/tempo.yaml
+            - -target=live-store
+            - -live-store.instance-availability-zone=zone-a
+          ports:
+            - containerPort: 3200
+              name: http
+            - containerPort: 7946
+              name: memberlist
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3200
+            initialDelaySeconds: 15
+            timeoutSeconds: 1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: tempo-conf
+              mountPath: /conf
+            - name: live-store-data
+              mountPath: /var/tempo
+      terminationGracePeriodSeconds: 1200
+      volumes:
+        - name: tempo-conf
+          configMap:
+            name: tempo-config
+        - name: live-store-data
+          emptyDir: {}
+---
+# Zone B
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: live-store-zone-b
+  namespace: tempo-kafka
+spec:
+  serviceName: live-store-zone-b
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: live-store
+      zone: zone-b
+      tempo-gossip-member: "true"
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: live-store
+        zone: zone-b
+        tempo-gossip-member: "true"
+    spec:
+      containers:
+        - name: live-store
+          image: localhost/pavolloffay/tempo:no-kafka-1
+          args:
+            - -config.file=/conf/tempo.yaml
+            - -target=live-store
+            - -live-store.instance-availability-zone=zone-b
+          ports:
+            - containerPort: 3200
+              name: http
+            - containerPort: 7946
+              name: memberlist
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3200
+            initialDelaySeconds: 15
+            timeoutSeconds: 1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: tempo-conf
+              mountPath: /conf
+            - name: live-store-data
+              mountPath: /var/tempo
+      terminationGracePeriodSeconds: 1200
+      volumes:
+        - name: tempo-conf
+          configMap:
+            name: tempo-config
+        - name: live-store-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: live-store-zone-a
+  namespace: tempo-kafka
+spec:
+  clusterIP: None
+  ports:
+    - name: http
+      port: 3200
+      targetPort: 3200
+  selector:
+    app: live-store
+    zone: zone-a
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: live-store-zone-b
+  namespace: tempo-kafka
+spec:
+  clusterIP: None
+  ports:
+    - name: http
+      port: 3200
+      targetPort: 3200
+  selector:
+    app: live-store
+    zone: zone-b

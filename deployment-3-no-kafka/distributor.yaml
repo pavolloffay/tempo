@@ -1,0 +1,76 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: distributor
+  namespace: tempo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: distributor
+      tempo-gossip-member: "true"
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: distributor
+        tempo-gossip-member: "true"
+    spec:
+      containers:
+        - name: distributor
+          image: localhost/pavolloffay/tempo:no-kafka-1
+          args:
+            - -config.file=/conf/tempo.yaml
+            - -target=distributor
+          ports:
+            - containerPort: 3200
+              name: http
+            - containerPort: 4317
+              name: otlp-grpc
+            - containerPort: 4318
+              name: otlp-http
+            - containerPort: 7946
+              name: memberlist
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3200
+            initialDelaySeconds: 15
+            timeoutSeconds: 1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: tempo-conf
+              mountPath: /conf
+      volumes:
+        - name: tempo-conf
+          configMap:
+            name: tempo-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: distributor
+  namespace: tempo
+spec:
+  ports:
+    - name: http
+      port: 3200
+      targetPort: 3200
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+    - name: otlp-http
+      port: 4318
+      targetPort: 4318
+  selector:
+    app: distributor

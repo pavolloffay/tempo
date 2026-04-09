@@ -1,0 +1,71 @@
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: backend-scheduler
+  namespace: tempo-kafka
+spec:
+  serviceName: backend-scheduler
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend-scheduler
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: backend-scheduler
+    spec:
+      containers:
+        - name: backend-scheduler
+          image: localhost/pavolloffay/tempo:no-kafka-1
+          args:
+            - -config.file=/conf/tempo.yaml
+            - -target=backend-scheduler
+          ports:
+            - containerPort: 3200
+              name: http
+            - containerPort: 9095
+              name: grpc
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3200
+            initialDelaySeconds: 15
+            timeoutSeconds: 1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: tempo-conf
+              mountPath: /conf
+            - name: backend-scheduler-data
+              mountPath: /var/tempo
+      volumes:
+        - name: tempo-conf
+          configMap:
+            name: tempo-config
+        - name: backend-scheduler-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-scheduler
+  namespace: tempo-kafka
+spec:
+  ports:
+    - name: http
+      port: 3200
+      targetPort: 3200
+    - name: grpc
+      port: 9095
+      targetPort: 9095
+  selector:
+    app: backend-scheduler

@@ -1,0 +1,73 @@
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: block-builder
+  namespace: tempo-kafka
+spec:
+  serviceName: block-builder
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: block-builder
+      tempo-gossip-member: "true"
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: block-builder
+        tempo-gossip-member: "true"
+    spec:
+      containers:
+        - name: block-builder
+          image: localhost/pavolloffay/tempo:no-kafka-1
+          args:
+            - -config.file=/conf/tempo.yaml
+            - -target=block-builder
+          ports:
+            - containerPort: 3200
+              name: http
+            - containerPort: 7946
+              name: memberlist
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3200
+            initialDelaySeconds: 15
+            timeoutSeconds: 1
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          volumeMounts:
+            - name: tempo-conf
+              mountPath: /conf
+            - name: block-builder-data
+              mountPath: /var/tempo
+      terminationGracePeriodSeconds: 60
+      volumes:
+        - name: tempo-conf
+          configMap:
+            name: tempo-config
+        - name: block-builder-data
+          emptyDir:
+            sizeLimit: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: block-builder
+  namespace: tempo-kafka
+spec:
+  clusterIP: None
+  ports:
+    - name: http
+      port: 3200
+      targetPort: 3200
+  selector:
+    app: block-builder

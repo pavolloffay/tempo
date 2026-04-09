@@ -1,0 +1,88 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tempo-config
+  namespace: tempo-kafka
+data:
+  tempo.yaml: |
+    stream_over_http_enabled: true
+    partition_ring_live_store: true
+
+    server:
+      http_listen_port: 3200
+
+    distributor:
+      receivers:
+        otlp:
+          protocols:
+            grpc:
+              endpoint: "0.0.0.0:4317"
+            http:
+              endpoint: "0.0.0.0:4318"
+
+    memberlist:
+      abort_if_cluster_join_fails: false
+      bind_port: 7946
+      join_members:
+        - dns+gossip-ring.tempo-kafka.svc.cluster.local.:7946
+
+    ingest:
+      kafka:
+        address: tempo-kafka-kafka-bootstrap.tempo-kafka.svc.cluster.local:9092
+        topic: tempo-ingest
+
+    live_store:
+      ring:
+        kvstore:
+          store: memberlist
+      readiness_target_lag: 5s
+      readiness_max_wait: 5m0s
+      partition_ring:
+        kvstore:
+          store: memberlist
+        min_partition_owners_count: 1
+        min_partition_owners_duration: 10s
+        delete_inactive_partition_after: 35m
+
+    block_builder:
+      consume_cycle_duration: 30s
+      assigned_partitions:
+        block-builder-0: [0, 1, 2]
+
+    backend_scheduler:
+      provider:
+        compaction:
+          compaction:
+            block_retention: 1h
+
+    backend_worker:
+      backend_scheduler_addr: backend-scheduler.tempo-kafka.svc.cluster.local.:9095
+      compaction:
+        block_retention: 1h
+      ring:
+        kvstore:
+          store: memberlist
+
+    querier:
+      frontend_worker:
+        frontend_address: query-frontend-discovery.tempo-kafka.svc.cluster.local.:9095
+      query_live_store: true
+
+    query_frontend:
+      rf1_after: "1999-01-01T00:00:00Z"
+
+    storage:
+      trace:
+        backend: s3
+        s3:
+          bucket: tempo
+          endpoint: minio.tempo-kafka.svc.cluster.local:9000
+          access_key: tempo
+          secret_key: supersecret
+          insecure: true
+        wal:
+          path: /var/tempo/wal
+
+    usage_report:
+      reporting_enabled: false
