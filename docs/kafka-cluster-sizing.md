@@ -264,3 +264,34 @@ Network: ~51 Mbps per broker (RF2) / ~66 Mbps (RF3) sustained, ~153-198 Mbps pea
 | **1x.small** | up to 500 GB/day | 3 | 50-100 | 6 cores | 48 GB | 1 Gbps | 400 GB | 600 GB |
 | **1x.medium (3-node)** | up to 2 TB/day | 3 | 100-200 | 18 (RF2) / 24 (RF3) cores | 96 GB | 1-10 Gbps | 1.6 TB | 2.3 TB |
 | **1x.medium (5-node)** | up to 2 TB/day | 5 | 100-200 | 20 cores | 80 (RF2) / 160 (RF3) GB | 1 Gbps | 1.6 TB | 2.3 TB |
+
+## Comparison with AMQ Streams Generic Sizing
+
+The [AMQ Streams sizing recommendations](https://access.redhat.com/solutions/4205851) provide generic Kafka cluster sizing for multi-tenant, general-purpose workloads. The Tempo-specific sizes above are intentionally smaller because Tempo's Kafka usage is narrower in scope. This section documents the key differences.
+
+### Side-by-Side Comparison
+
+| Resource | AMQ Streams Small (prod) | AMQ Streams Large (prod) | AMQ Streams Dev | Tempo 1x.small | Tempo 1x.medium (3-node RF3) |
+|---|---|---|---|---|---|
+| CPU per broker | 12+ cores | 12+ cores | 1 core | 2 cores | 8 cores |
+| Memory per broker | 64 GB+ | 64 GB+ | 2 GB+ | 16 GB | 32 GB |
+| Disk per broker | 1 TB+ | 1 TB+ | 100 GB+ | 130-200 GB | 530-770 GB |
+| KRaft controllers | 4+ cores, 8 GB+ (dedicated) | 4+ cores, 16 GB+ (dedicated) | 1+ core, 1 GB+ | Combined with broker | Combined with broker |
+
+### Why Tempo Sizes Are Smaller
+
+1. **Single-purpose workload.** AMQ Streams sizes for arbitrary multi-tenant Kafka clusters with many topics, diverse producers, and varying consumer patterns. Tempo uses a single topic with one known producer (the distributor), three consumer groups, and a predictable message format (protobuf-encoded traces).
+
+2. **Low retention.** AMQ Streams sizes assume arbitrary retention policies. Tempo uses Kafka as a short-lived buffer with 24-hour retention. Data is durable in object storage once consumed — Kafka is not the source of truth. This dramatically reduces disk requirements.
+
+3. **Consumers read from the tail.** Tempo's consumers (block-builder, live-store, metrics-generator) are designed to keep up with producers. Consumer lag is typically low, meaning reads hit page cache rather than disk. This reduces both disk I/O and the memory needed for page cache compared to workloads with high consumer lag.
+
+4. **Predictable throughput.** Trace ingest rates are relatively stable and bounded by the number of instrumented services. Unlike event-driven systems with unpredictable spikes, Tempo's ingest load is proportional to request traffic, which changes gradually.
+
+### Areas Where Tempo Sizes May Be Aggressive
+
+1. **CPU at small sizes.** AMQ Streams recommends 12+ cores per broker even for small production clusters. Our pico (1 core) and extra-small (1 core) sizes are well below this. Kafka needs CPU for JVM garbage collection, network thread handling, log segment rolling, and — critically — ZSTD compression when configured at the topic level. At very low throughput this is acceptable, but operators should monitor broker CPU and increase if compression overhead or GC pauses become visible.
+
+2. **Memory at small sizes.** AMQ Streams recommends 64 GB+ for production brokers. Our pico (4 GB) and extra-small (8 GB) sizes rely on Tempo's low consumer lag to keep reads in page cache. If consumer lag grows (e.g., block-builder is slow), these sizes may not have enough page cache and brokers will fall back to disk reads. The medium size (32 GB) aligns with [Confluent's production minimum](https://docs.confluent.io/platform/current/kafka/deployment.html).
+
+3. **Combined controller+broker roles.** AMQ Streams recommends dedicated KRaft controllers with 4+ cores and 8+ GB. Our sizes combine controller and broker roles on the same nodes. This is acceptable for clusters with fewer than 200 partitions, but at higher partition counts the controller metadata workload can compete with broker I/O. If partition counts grow beyond the recommended ranges, consider separating controller and broker roles.
