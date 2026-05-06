@@ -157,16 +157,31 @@ cleanup.policy=delete
 Kafka cluster sizing follows t-shirt sizes inspired by [LokiStack sizing](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.2/html/configuring_logging/configuring-lokistack-storage). All sizes assume:
 
 - Combined controller+broker roles (KRaft mode)
-- Replication factor 3 with `min.insync.replicas=2`
 - ZSTD compression at topic level (~0.35x ratio on protobuf trace data)
 - 24-hour retention
 
-Disk formula:
+Both RF2 and RF3 are viable options. Kafka is a transient buffer in Tempo — data is durable in object storage once consumed. LokiStack uses RF2 for all production sizes in a similar pattern.
+
+| Replication Factor | `min.insync.replicas` | Write availability during 1 broker failure | Disk cost |
+|---|---|---|---|
+| **RF2** | 1 | Writes continue | Lower (33% less than RF3) |
+| **RF3** | 2 | Writes continue | Higher |
+
+**Note on partitions**: Tempo defaults to 1000 partitions (`--kafka.auto-create-topic-default-partitions`), regardless of deployment size. The partition counts listed below are recommendations for right-sizing. Fewer partitions reduce metadata overhead on Kafka controllers and the number of open file handles. Override the default by setting the config flag or pre-creating the topic with the desired partition count.
+
+Formulas:
 
 ```
-total_disk = daily_ingest × compression_ratio × replication_factor × overhead
-           = daily_ingest × 0.35 × 3 × 1.1
+total_disk   = daily_ingest × compression_ratio × replication_factor × overhead
+             = daily_ingest × 0.35 × RF × 1.1
+
+sustained_throughput = daily_ingest / 86400
+
+cpu_per_broker  = 1 core per ~6 MB/s of total broker I/O (writes + reads)
+memory_per_broker = ~2 GB per 1 MB/s of sustained throughput for page cache + JVM heap
 ```
+
+Total broker I/O per broker = `(sustained_throughput × RF + sustained_throughput × num_consumers) / num_brokers`
 
 ### 1x.pico
 
@@ -176,16 +191,16 @@ For minimal production or pre-production environments with very low trace volume
 |---|---|
 | **Ingest rate** | up to 50 GB/day |
 | **Sustained throughput** | ~0.6 MB/s |
-| **Write throughput (RF3)** | ~1.8 MB/s aggregate |
+| **Write throughput** | ~1.2 MB/s (RF2) / ~1.8 MB/s (RF3) aggregate |
 | **Read throughput (3 consumers)** | ~1.8 MB/s aggregate |
 | **Brokers** | 3 |
 | **Partitions** | 20-30 |
 
-| Resource | Per Broker | Total (3 Brokers) |
-|---|---|---|
-| CPU | 1 core | **3 cores** |
-| Memory | 4 GB | **12 GB** |
-| Disk | 20 GB | **60 GB** |
+| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
+|---|---|---|---|---|
+| CPU | 1 core | **3 cores** | 1.5 cores | **4.5 cores** |
+| Memory | 4 GB | **12 GB** | 6 GB | **18 GB** |
+| Disk | 13 GB | **40 GB** | 20 GB | **60 GB** |
 
 ### 1x.extra-small
 
@@ -195,16 +210,16 @@ For small development or staging environments with low trace volume.
 |---|---|
 | **Ingest rate** | up to 100 GB/day |
 | **Sustained throughput** | ~1.2 MB/s |
-| **Write throughput (RF3)** | ~3.5 MB/s aggregate |
+| **Write throughput** | ~2.4 MB/s (RF2) / ~3.5 MB/s (RF3) aggregate |
 | **Read throughput (3 consumers)** | ~3.5 MB/s aggregate |
 | **Brokers** | 3 |
 | **Partitions** | 30-50 |
 
-| Resource | Per Broker | Total (3 Brokers) |
-|---|---|---|
-| CPU | 2 cores | **6 cores** |
-| Memory | 8 GB | **24 GB** |
-| Disk | 40 GB | **120 GB** |
+| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
+|---|---|---|---|---|
+| CPU | 1.5 cores | **4.5 cores** | 2 cores | **6 cores** |
+| Memory | 6 GB | **18 GB** | 8 GB | **24 GB** |
+| Disk | 27 GB | **80 GB** | 40 GB | **120 GB** |
 
 ### 1x.small
 
@@ -214,16 +229,16 @@ For production environments with moderate trace volume.
 |---|---|
 | **Ingest rate** | up to 500 GB/day |
 | **Sustained throughput** | ~5.8 MB/s |
-| **Write throughput (RF3)** | ~17.4 MB/s aggregate |
+| **Write throughput** | ~11.6 MB/s (RF2) / ~17.4 MB/s (RF3) aggregate |
 | **Read throughput (3 consumers)** | ~17.4 MB/s aggregate |
 | **Brokers** | 3 |
 | **Partitions** | 50-100 |
 
-| Resource | Per Broker | Total (3 Brokers) |
-|---|---|---|
-| CPU | 4 cores | **12 cores** |
-| Memory | 16 GB | **48 GB** |
-| Disk | 200 GB | **600 GB** |
+| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
+|---|---|---|---|---|
+| CPU | 3 cores | **9 cores** | 4 cores | **12 cores** |
+| Memory | 12 GB | **36 GB** | 16 GB | **48 GB** |
+| Disk | 130 GB | **400 GB** | 200 GB | **600 GB** |
 
 ### 1x.medium
 
@@ -233,22 +248,32 @@ For production environments with high trace volume. This is the primary sizing t
 |---|---|
 | **Ingest rate** | up to 2 TB/day |
 | **Sustained throughput** | ~23.7 MB/s |
-| **Write throughput (RF3)** | ~71 MB/s aggregate |
+| **Write throughput** | ~47 MB/s (RF2) / ~71 MB/s (RF3) aggregate |
 | **Read throughput (3 consumers)** | ~71 MB/s aggregate |
 | **Brokers** | 3-5 |
 | **Partitions** | 100-200 |
 
-| Resource | Per Broker (3-node) | Total (3 Brokers) | Per Broker (5-node) | Total (5 Brokers) |
+3-broker cluster:
+
+| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
 |---|---|---|---|---|
-| CPU | 8 cores | **24 cores** | 4-6 cores | **20-30 cores** |
-| Memory | 64 GB | **192 GB** | 32 GB | **160 GB** |
-| Disk | 1.1-1.2 TB | **3.3-3.6 TB** | 660-720 GB | **3.3-3.6 TB** |
+| CPU | 6 cores | **18 cores** | 8 cores | **24 cores** |
+| Memory | 48 GB | **144 GB** | 64 GB | **192 GB** |
+| Disk | 530 GB | **1.6 TB** | 770 GB | **2.3 TB** |
+
+5-broker cluster:
+
+| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
+|---|---|---|---|---|
+| CPU | 3 cores | **15 cores** | 4-6 cores | **20-30 cores** |
+| Memory | 24 GB | **120 GB** | 32 GB | **160 GB** |
+| Disk | 320 GB | **1.6 TB** | 460 GB | **2.3 TB** |
 
 ### Summary
 
-| Size | Ingest Rate | Brokers | Partitions | Total CPU | Total Memory | Total Disk |
-|---|---|---|---|---|---|---|
-| **1x.pico** | up to 50 GB/day | 3 | 20-30 | 3 cores | 12 GB | 60 GB |
-| **1x.extra-small** | up to 100 GB/day | 3 | 30-50 | 6 cores | 24 GB | 120 GB |
-| **1x.small** | up to 500 GB/day | 3 | 50-100 | 12 cores | 48 GB | 600 GB |
-| **1x.medium** | up to 2 TB/day | 3-5 | 100-200 | 20-24 cores | 160-192 GB | 3.3-3.6 TB |
+| Size | Ingest Rate | Brokers | Partitions | Total CPU (RF2) | Total CPU (RF3) | Total Memory (RF2) | Total Memory (RF3) | Total Disk (RF2) | Total Disk (RF3) |
+|---|---|---|---|---|---|---|---|---|---|
+| **1x.pico** | up to 50 GB/day | 3 | 20-30 | 3 cores | 4.5 cores | 12 GB | 18 GB | 40 GB | 60 GB |
+| **1x.extra-small** | up to 100 GB/day | 3 | 30-50 | 4.5 cores | 6 cores | 18 GB | 24 GB | 80 GB | 120 GB |
+| **1x.small** | up to 500 GB/day | 3 | 50-100 | 9 cores | 12 cores | 36 GB | 48 GB | 400 GB | 600 GB |
+| **1x.medium** | up to 2 TB/day | 3-5 | 100-200 | 15-18 cores | 20-24 cores | 120-144 GB | 160-192 GB | 1.6 TB | 2.3 TB |
