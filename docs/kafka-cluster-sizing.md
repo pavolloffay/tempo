@@ -44,102 +44,6 @@ Three independent consumer groups read from the same topic. Each maintains its o
 | Idempotent writes | Disabled | Duplicates handled by compactor |
 | Compression | Not configured | Must be set at topic/broker level |
 
-## Sizing Example: 2 TB/day Ingest, 24h Retention
-
-### Input Parameters
-
-| Parameter | Value |
-|---|---|
-| Daily span data ingest | 2 TB/day |
-| Kafka retention | 24 hours |
-| Replication factor | 3 (recommended, with `min.insync.replicas=2`) |
-| Compression | ZSTD or Snappy at topic level |
-
-### Storage Calculation
-
-Tempo does **not** configure compression on the producer. Configure it at the Kafka topic or broker level. Protobuf-encoded trace data compresses well.
-
-| Factor | Without Compression | With Compression (Snappy ~0.5x) | With Compression (ZSTD ~0.35x) |
-|---|---|---|---|
-| Data in retention window | 2 TB | 2 TB | 2 TB |
-| After compression (per replica) | 2 TB | ~1 TB | ~0.7 TB |
-| x Replication factor 3 | 6 TB | ~3 TB | ~2.1 TB |
-| + Kafka overhead (~10%) | **~6.6 TB** | **~3.3 TB** | **~2.3 TB** |
-
-### Throughput Calculation
-
-| Metric | Value |
-|---|---|
-| Sustained ingest rate | 2 TB / 86,400s = **~23.7 MB/s** |
-| Peak ingest (2-3x burst) | **~50-70 MB/s** |
-| Write throughput (RF3) | 3 x 23.7 = **~71 MB/s** aggregate broker writes |
-| Read throughput (3 consumer groups) | 3 x 23.7 = **~71 MB/s** aggregate broker reads |
-| **Total broker I/O** | **~142 MB/s** sustained, **~280-420 MB/s** peak |
-
-Consumer reads from the tail of the log typically hit page cache and do not generate disk I/O.
-
-### Partition Count
-
-Tempo defaults to 1000 partitions (`auto_create_topic_default_partitions`). At 2 TB/day (~24 MB/s), that yields only ~24 KB/s per partition. For this throughput:
-
-- **100-200 partitions** is sufficient for data distribution
-- Match the partition count to the number of block-builder + live-store instances
-- Fewer partitions = less metadata overhead on controllers and fewer open file handles
-
-## Cluster Configurations (Combined Controller+Broker Roles, KRaft)
-
-### Option A: 3-Node Cluster (Minimum for RF3)
-
-| Resource | Per Node |
-|---|---|
-| CPU | 8 cores |
-| Memory | 64 GB |
-| Disk | 1.1-1.2 TB NVMe/SSD (with compression) |
-| Network | 10 Gbps recommended |
-| KRaft role | Combined controller+broker |
-| Partitions | 100-200 |
-
-**Trade-off**: No headroom for a broker failure. When one node is down, under-replicated partitions cannot recover until it returns. Acceptable for non-critical workloads.
-
-### Option B: 5-Node Cluster (Recommended)
-
-| Resource | Per Node |
-|---|---|
-| CPU | 4-6 cores |
-| Memory | 32 GB |
-| Disk | 660-720 GB NVMe/SSD (with compression) |
-| Network | 1-10 Gbps |
-| KRaft role | Combined (3 voters, 2 observers) |
-| Partitions | 200-300 |
-
-**Benefit**: Survives 1 broker loss with full RF3 maintained. Spreads I/O across more nodes. 3 KRaft controller voters maintain quorum.
-
-### Option C: 3-Node Cluster, RF2 (Cost-Optimized)
-
-| Resource | Per Node |
-|---|---|
-| CPU | 4-6 cores |
-| Memory | 32 GB |
-| Disk | ~750 GB NVMe/SSD (with compression) |
-| Network | 1-10 Gbps |
-| Total disk | ~2.2 TB |
-
-**Trade-off**: Lower durability. A single broker failure risks data loss during the failure window. May be acceptable when Tempo's block-builder and live-store consumers are keeping up (low lag).
-
-### Comparison Summary
-
-| | 3-Node RF3 (Min) | 5-Node RF3 (Recommended) | 3-Node RF2 (Budget) |
-|---|---|---|---|
-| Nodes | 3 | 5 | 3 |
-| Disk per node | 1.1-1.2 TB | 660-720 GB | ~750 GB |
-| **Total disk** | **3.3-3.6 TB** | **3.3-3.6 TB** | **~2.2 TB** |
-| CPU per node | 8 cores | 4-6 cores | 4-6 cores |
-| **Total CPU** | **24 cores** | **20-30 cores** | **12-18 cores** |
-| Memory per node | 64 GB | 32 GB | 32 GB |
-| **Total memory** | **192 GB** | **160 GB** | **96 GB** |
-| Failure tolerance | 0 (degraded) | 1 broker | 0 (data risk) |
-| Compression | ZSTD (topic-level) | ZSTD (topic-level) | ZSTD (topic-level) |
-
 ## Recommended Kafka Topic Configuration
 
 ```properties
@@ -162,26 +66,82 @@ Kafka cluster sizing follows t-shirt sizes inspired by [LokiStack sizing](https:
 
 Both RF2 and RF3 are viable options. Kafka is a transient buffer in Tempo — data is durable in object storage once consumed. LokiStack uses RF2 for all production sizes in a similar pattern.
 
-| Replication Factor | `min.insync.replicas` | Write availability during 1 broker failure | Disk cost |
-|---|---|---|---|
-| **RF2** | 1 | Writes continue | Lower (33% less than RF3) |
-| **RF3** | 2 | Writes continue | Higher |
+### Replication Factor Trade-offs
+
+| | RF2 (`min.insync.replicas=1`) | RF3 (`min.insync.replicas=2`) |
+|---|---|---|
+| **Data copies** | 2 | 3 |
+| **Broker failure tolerance (reads)** | 1 | 2 |
+| **Broker failure tolerance (writes)** | 1 (ISR can drop to 1) | 1 (ISR can drop to 2, still meets min ISR) |
+| **Simultaneous broker failures before data loss** | 2 (both replicas must fail) | 3 (all replicas must fail) |
+| **Risk during single broker failure** | No redundancy left — a second failure causes data loss | 1 replica of redundancy remains |
+| **Disk cost** | Baseline | +50% vs RF2 |
+| **CPU/Memory cost** | Baseline | +25-30% vs RF2 (more replication I/O) |
+| **Network overhead** | 1 replication stream per partition | 2 replication streams per partition |
+| **Recovery time after broker failure** | Faster (less data to replicate) | Slower (more data to replicate) |
+
+**When RF2 is appropriate:**
+- Kafka is used as a short-lived buffer, not as long-term storage
+- Consumers (block-builder, live-store, metrics-generator) are keeping up with low lag
+- A brief gap in trace data during a double failure is acceptable (observability data, not transactional)
+- Cost efficiency is a priority
+
+**When RF3 is preferred:**
+- Strict durability requirements even during broker failures
+- Broker maintenance windows are long or frequent (rolling restarts, upgrades)
+- Consumer lag is high, meaning data sits in Kafka longer before being consumed
+- The environment cannot tolerate any trace data loss
+
+### Impact on Rolling Upgrades and Restarts
+
+Rolling upgrades (Kafka version upgrades, config changes, certificate rotation) require restarting brokers one at a time. During each restart, partitions hosted on that broker lose one replica.
+
+**RF2**: When a broker is restarting, its partitions drop to a single replica (ISR=1). Writes continue since `min.insync.replicas=1` is satisfied, but there is **zero redundancy** for the duration of the restart. If the remaining replica also fails during this window, data is lost. With a 3-broker cluster, roughly one third of partitions are in this vulnerable state during each broker restart.
+
+**RF3**: When a broker is restarting, its partitions still have 2 replicas (ISR=2). Writes continue since `min.insync.replicas=2` is satisfied, and **one replica of redundancy remains**. A second concurrent failure would reduce ISR below 2, blocking writes but not losing data. Data loss requires all 3 replicas to fail simultaneously.
+
+| Scenario | RF2 | RF3 |
+|---|---|---|
+| Normal operation | 1 failure tolerance | 2 failure tolerance |
+| During rolling restart (1 broker down) | **0 failure tolerance** | 1 failure tolerance |
+| During rolling restart (2 brokers down) | **Data loss risk** | **0 failure tolerance, writes blocked** |
+
+This is the strongest argument for RF3 in production — rolling restarts are routine, and each one creates a window where RF2 has no safety margin.
 
 **Note on partitions**: Tempo defaults to 1000 partitions (`--kafka.auto-create-topic-default-partitions`), regardless of deployment size. The partition counts listed below are recommendations for right-sizing. Fewer partitions reduce metadata overhead on Kafka controllers and the number of open file handles. Override the default by setting the config flag or pre-creating the topic with the desired partition count.
 
-Formulas:
+Sizing methodology:
 
 ```
-total_disk   = daily_ingest × compression_ratio × replication_factor × overhead
-             = daily_ingest × 0.35 × RF × 1.1
-
 sustained_throughput = daily_ingest / 86400
+total_broker_io_per_broker = (sustained_throughput × RF + sustained_throughput × num_consumers) / num_brokers
 
-cpu_per_broker  = 1 core per ~6 MB/s of total broker I/O (writes + reads)
-memory_per_broker = ~2 GB per 1 MB/s of sustained throughput for page cache + JVM heap
+total_disk = daily_ingest × compression_ratio × RF × overhead
+           = daily_ingest × 0.35 × RF × 1.1
 ```
 
-Total broker I/O per broker = `(sustained_throughput × RF + sustained_throughput × num_consumers) / num_brokers`
+**CPU**: Kafka is rarely CPU-bound — disk and network are the typical bottlenecks ([Apache Kafka: Hardware and OS](https://kafka.apache.org/documentation/#hwandos)). However, ZSTD compression adds significant CPU overhead. [Cloudera benchmarks](https://docs-archive.cloudera.com/HDPDocuments/HDF3/HDF-3.1.1/bk_planning-your-deployment/content/ch_hardware-sizing.html) estimate ~75 MB/s throughput per 8-core node as a conservative baseline. With ZSTD compression overhead, we use ~50 MB/s per 8-core node (~6 MB/s per core). The replication factor affects CPU because each additional replica adds replication I/O that brokers must handle.
+
+**Memory**: [Confluent recommends](https://docs.confluent.io/platform/current/kafka/deployment.html) JVM heap of 4-6 GB (never more than 8 GB) with the remainder allocated to OS page cache. The minimum page cache should cover `write_throughput_per_broker × 30 seconds` to buffer active readers and writers. For production workloads, Confluent recommends a minimum of 32 GB total RAM per broker. Kafka relies heavily on page cache — consumers reading from the tail of the log read from memory, not disk. RF affects memory indirectly: higher RF means more replication writes per broker, requiring more page cache to keep recent data in memory.
+
+**Network**: Network is frequently the bottleneck in Kafka clusters ([Apache Kafka: Hardware and OS](https://kafka.apache.org/documentation/#hwandos)). Each broker handles inbound traffic (producer writes + follower replication) and outbound traffic (leader replication + consumer reads) simultaneously. Tempo does **not** configure producer-side compression, so producer → broker traffic is **uncompressed**. Replication between brokers and consumer reads are compressed (when topic-level compression is configured). With ZSTD compression, replication and consumer traffic is ~0.35x the raw ingest rate.
+
+```
+per_broker_inbound  = sustained / num_brokers                                        # producers (uncompressed)
+                    + sustained × compression_ratio × (RF-1) / num_brokers           # follower replication (compressed)
+
+per_broker_outbound = sustained × compression_ratio × (RF-1) / num_brokers           # leader replication (compressed)
+                    + sustained × compression_ratio × num_consumers / num_brokers    # consumer reads (compressed)
+```
+
+Target ≤70% NIC utilization at sustained throughput to leave headroom for bursts (2-3x) and partition rebalancing. Consumer reads from the tail of the log hit page cache (no disk I/O) but do consume network bandwidth.
+
+**References**:
+- [Apache Kafka: Hardware and OS](https://kafka.apache.org/documentation/#hwandos)
+- [Confluent: Running Kafka in Production](https://docs.confluent.io/platform/current/kafka/deployment.html)
+- [AWS: Best practices for right-sizing Kafka clusters](https://aws.amazon.com/blogs/big-data/best-practices-for-right-sizing-your-apache-kafka-clusters-to-optimize-performance-and-cost/)
+- [Cloudera: Hardware Sizing Recommendations](https://docs-archive.cloudera.com/HDPDocuments/HDF3/HDF-3.1.1/bk_planning-your-deployment/content/ch_hardware-sizing.html)
+- [Strimzi: Optimizing Kafka broker configuration](https://strimzi.io/blog/2021/06/08/broker-tuning/)
 
 ### 1x.pico
 
@@ -196,11 +156,15 @@ For minimal production or pre-production environments with very low trace volume
 | **Brokers** | 3 |
 | **Partitions** | 20-30 |
 
-| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
-|---|---|---|---|---|
-| CPU | 1 core | **3 cores** | 1.5 cores | **4.5 cores** |
-| Memory | 4 GB | **12 GB** | 6 GB | **18 GB** |
-| Disk | 13 GB | **40 GB** | 20 GB | **60 GB** |
+At this scale (~1 MB/s total I/O per broker), resources are at baseline minimums regardless of RF.
+
+| Resource | Per Broker | Total (3 Brokers) | Notes |
+|---|---|---|---|
+| CPU | 1 core | **3 cores** | Well below CPU threshold |
+| Memory | 4 GB | **12 GB** | JVM 2 GB + page cache + OS |
+| Network | 1 Gbps | | ~3 Mbps per broker — minimal |
+| Disk (RF2) | 13 GB | **40 GB** | |
+| Disk (RF3) | 20 GB | **60 GB** | |
 
 ### 1x.extra-small
 
@@ -215,11 +179,15 @@ For small development or staging environments with low trace volume.
 | **Brokers** | 3 |
 | **Partitions** | 30-50 |
 
-| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
-|---|---|---|---|---|
-| CPU | 1.5 cores | **4.5 cores** | 2 cores | **6 cores** |
-| Memory | 6 GB | **18 GB** | 8 GB | **24 GB** |
-| Disk | 27 GB | **80 GB** | 40 GB | **120 GB** |
+At this scale (~2 MB/s total I/O per broker), resources are at baseline minimums regardless of RF.
+
+| Resource | Per Broker | Total (3 Brokers) | Notes |
+|---|---|---|---|
+| CPU | 1 core | **3 cores** | Well below CPU threshold |
+| Memory | 8 GB | **24 GB** | JVM 4 GB + page cache + OS |
+| Network | 1 Gbps | | ~6 Mbps per broker — minimal |
+| Disk (RF2) | 27 GB | **80 GB** | |
+| Disk (RF3) | 40 GB | **120 GB** | |
 
 ### 1x.small
 
@@ -234,11 +202,15 @@ For production environments with moderate trace volume.
 | **Brokers** | 3 |
 | **Partitions** | 50-100 |
 
-| Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
-|---|---|---|---|---|
-| CPU | 3 cores | **9 cores** | 4 cores | **12 cores** |
-| Memory | 12 GB | **36 GB** | 16 GB | **48 GB** |
-| Disk | 130 GB | **400 GB** | 200 GB | **600 GB** |
+Total I/O per broker: ~10 MB/s (RF2) / ~12 MB/s (RF3). Still moderate — CPU and memory difference between RF2 and RF3 is minor.
+
+| Resource | Per Broker | Total (3 Brokers) | Notes |
+|---|---|---|---|
+| CPU | 2 cores | **6 cores** | ~12 MB/s is well within Cloudera's 75 MB/s per 8-core |
+| Memory | 16 GB | **48 GB** | JVM 6 GB + ~10 GB page cache |
+| Network | 1 Gbps | | ~27 Mbps per broker sustained, ~80 Mbps peak |
+| Disk (RF2) | 130 GB | **400 GB** | |
+| Disk (RF3) | 200 GB | **600 GB** | |
 
 ### 1x.medium
 
@@ -253,27 +225,42 @@ For production environments with high trace volume. This is the primary sizing t
 | **Brokers** | 3-5 |
 | **Partitions** | 100-200 |
 
+At this scale, RF affects CPU and memory. RF3 generates 50% more replication I/O per broker than RF2, requiring more CPU for network/disk handling and more page cache for replication data.
+
 3-broker cluster:
+
+Total I/O per broker: ~40 MB/s (RF2) / ~47 MB/s (RF3).
 
 | Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
 |---|---|---|---|---|
 | CPU | 6 cores | **18 cores** | 8 cores | **24 cores** |
-| Memory | 48 GB | **144 GB** | 64 GB | **192 GB** |
+| Memory | 32 GB | **96 GB** | 32 GB | **96 GB** |
+| Network | 1 Gbps | | 1-10 Gbps | |
 | Disk | 530 GB | **1.6 TB** | 770 GB | **2.3 TB** |
+
+Network: ~85 Mbps per broker (RF2) / ~110 Mbps (RF3) sustained, ~255-330 Mbps peak. 1 Gbps is sufficient with compression; 10 Gbps recommended for RF3 to handle bursts and partition rebalancing.
+
+Memory: 32 GB per broker is Confluent's production minimum (JVM 6 GB + ~24 GB page cache + OS). Sufficient for both RF2 and RF3 at this throughput since consumers read from the tail.
 
 5-broker cluster:
 
+Total I/O per broker: ~24 MB/s (RF2) / ~28 MB/s (RF3).
+
 | Resource | Per Broker (RF2) | Total (RF2) | Per Broker (RF3) | Total (RF3) |
 |---|---|---|---|---|
-| CPU | 3 cores | **15 cores** | 4-6 cores | **20-30 cores** |
-| Memory | 24 GB | **120 GB** | 32 GB | **160 GB** |
+| CPU | 4 cores | **20 cores** | 4 cores | **20 cores** |
+| Memory | 16 GB | **80 GB** | 32 GB | **160 GB** |
+| Network | 1 Gbps | | 1 Gbps | |
 | Disk | 320 GB | **1.6 TB** | 460 GB | **2.3 TB** |
+
+Network: ~51 Mbps per broker (RF2) / ~66 Mbps (RF3) sustained, ~153-198 Mbps peak. 1 Gbps is sufficient for both RFs.
 
 ### Summary
 
-| Size | Ingest Rate | Brokers | Partitions | Total CPU (RF2) | Total CPU (RF3) | Total Memory (RF2) | Total Memory (RF3) | Total Disk (RF2) | Total Disk (RF3) |
-|---|---|---|---|---|---|---|---|---|---|
-| **1x.pico** | up to 50 GB/day | 3 | 20-30 | 3 cores | 4.5 cores | 12 GB | 18 GB | 40 GB | 60 GB |
-| **1x.extra-small** | up to 100 GB/day | 3 | 30-50 | 4.5 cores | 6 cores | 18 GB | 24 GB | 80 GB | 120 GB |
-| **1x.small** | up to 500 GB/day | 3 | 50-100 | 9 cores | 12 cores | 36 GB | 48 GB | 400 GB | 600 GB |
-| **1x.medium** | up to 2 TB/day | 3-5 | 100-200 | 15-18 cores | 20-24 cores | 120-144 GB | 160-192 GB | 1.6 TB | 2.3 TB |
+| Size | Ingest Rate | Brokers | Partitions | Total CPU | Total Memory | Network | Total Disk (RF2) | Total Disk (RF3) |
+|---|---|---|---|---|---|---|---|---|
+| **1x.pico** | up to 50 GB/day | 3 | 20-30 | 3 cores | 12 GB | 1 Gbps | 40 GB | 60 GB |
+| **1x.extra-small** | up to 100 GB/day | 3 | 30-50 | 3 cores | 24 GB | 1 Gbps | 80 GB | 120 GB |
+| **1x.small** | up to 500 GB/day | 3 | 50-100 | 6 cores | 48 GB | 1 Gbps | 400 GB | 600 GB |
+| **1x.medium (3-node)** | up to 2 TB/day | 3 | 100-200 | 18 (RF2) / 24 (RF3) cores | 96 GB | 1-10 Gbps | 1.6 TB | 2.3 TB |
+| **1x.medium (5-node)** | up to 2 TB/day | 5 | 100-200 | 20 cores | 80 (RF2) / 160 (RF3) GB | 1 Gbps | 1.6 TB | 2.3 TB |
